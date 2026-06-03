@@ -1,0 +1,23 @@
+# Build output (binary has the same name as the module)
+/limnflow
+limnflow.exe
+
+# Go
+*.test
+*.out
+/dist/
+
+# macOS
+.DS_Store
+
+# Editor / IDE
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Local user config (do not commit personal settings)
+.limnflow
+
+# Private design notes (kept local, not published)
+docs/
