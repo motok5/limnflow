@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -565,6 +566,142 @@ func completePath(p string) (string, string, bool) {
 		listing[i] = n
 	}
 	return dirPart + common, strings.Join(listing, "  "), true
+}
+
+// ---- あいまい検索 (fzf 風) / ファイル横断検索 (rg 相当) ----
+
+// findSkipDirNames はファイル収集時に中身へ潜らないディレクトリ名。
+// 隠しディレクトリ (先頭 "." ) も別途スキップする。
+var findSkipDirNames = map[string]bool{
+	".git": true, "node_modules": true, "vendor": true, ".venv": true,
+	"venv": true, "__pycache__": true, "dist": true, "build": true,
+	"target": true, ".cache": true, ".idea": true, ".vscode": true,
+}
+
+// maxFileCandidates はファイル一覧収集の上限件数。巨大なツリーで走査が
+// 長時間化しないための安全弁。
+const maxFileCandidates = 20000
+
+// gatherFileCandidates は root 配下のファイルパス (root からの相対パス) を
+// 収集する。.git やビルド成果物ディレクトリなど、通常ユーザーが開きたく
+// ならないディレクトリはスキップする。エラーが出たエントリは無視して続行する。
+// isMarkdownPath は、LimnFlow が実際に開ける (Markdown として解釈できる)
+// 拡張子かどうかを返す。LimnFlow は Markdown アウトライナーであり任意の
+// テキスト/ソースファイルは開けないため、あいまい検索の候補もこれに絞る。
+func isMarkdownPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".md", ".markdown":
+		return true
+	default:
+		return false
+	}
+}
+
+func gatherFileCandidates(root string) []string {
+	var out []string
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if len(out) >= maxFileCandidates {
+			return filepath.SkipAll
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != root && (findSkipDirNames[name] || strings.HasPrefix(name, ".")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !isMarkdownPath(name) {
+			return nil
+		}
+		if rel, err := filepath.Rel(root, path); err == nil {
+			out = append(out, rel)
+		}
+		return nil
+	})
+	return out
+}
+
+// fuzzyScore は fzf 風のあいまいマッチングを行う。query の各文字が
+// (大小無視で) s 中に「出現順どおり」に現れれば ok=true とし、連続一致 /
+// 単語境界直後の一致 / 先頭一致にボーナスを与えたスコアを返す。
+// 1 文字でも出現順に見つからなければ ok=false。
+func fuzzyScore(query, s string) (score int, ok bool) {
+	if query == "" {
+		return 0, true
+	}
+	qr := []rune(strings.ToLower(query))
+	sr := []rune(s)
+	slow := []rune(strings.ToLower(s))
+
+	qi := 0
+	prevMatched := -2
+	for si := 0; si < len(slow) && qi < len(qr); si++ {
+		if slow[si] != qr[qi] {
+			continue
+		}
+		gain := 10
+		if si == prevMatched+1 {
+			gain += 15 // 連続一致
+		}
+		if si == 0 {
+			gain += 10 // 先頭一致
+		} else {
+			switch sr[si-1] {
+			case '/', '_', '-', '.', ' ':
+				gain += 10 // 単語境界の直後
+			default:
+				if sr[si] >= 'A' && sr[si] <= 'Z' && !(sr[si-1] >= 'A' && sr[si-1] <= 'Z') {
+					gain += 5 // camelCase 境界
+				}
+			}
+		}
+		gain -= si / 20 // 後方に行くほどわずかに減点
+		score += gain
+		prevMatched = si
+		qi++
+	}
+	if qi < len(qr) {
+		return 0, false
+	}
+	return score, true
+}
+
+// fuzzyFilter は candidates を query でフィルタし、スコア降順 (同点なら
+// 文字列の短い順) にソートして返す。query が空なら全件をスコア 0 のまま
+// 元の順序で返す。
+func fuzzyFilter(query string, candidates []string) []fuzzyMatch {
+	matches := make([]fuzzyMatch, 0, len(candidates))
+	for _, c := range candidates {
+		if score, ok := fuzzyScore(query, c); ok {
+			matches = append(matches, fuzzyMatch{text: c, score: score})
+		}
+	}
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score > matches[j].score
+		}
+		return len(matches[i].text) < len(matches[j].text)
+	})
+	return matches
+}
+
+// maxOpenFileMatchesShown は Open File モーダルに表示する候補の最大件数。
+const maxOpenFileMatchesShown = 8
+
+// openFileMatches は現在の openFileCandidates を query であいまいフィルタし、
+// 表示上限件数まで切り詰めて返す。
+func (m Model) openFileMatches(query string) []fuzzyMatch {
+	if len(m.openFileCandidates) == 0 {
+		return nil
+	}
+	matches := fuzzyFilter(query, m.openFileCandidates)
+	if len(matches) > maxOpenFileMatchesShown {
+		matches = matches[:maxOpenFileMatchesShown]
+	}
+	return matches
 }
 
 // linkifyText は text 内の markdown リンク `[label](url)` を OSC 8 ハイパーリンク
@@ -1511,6 +1648,86 @@ func previewImageCmd(absPath string) tea.Cmd {
 	})
 }
 
+// findResultsMsg は findFilesCmd (Find in Files の非同期検索) 完了時に Update に
+// 届くメッセージ。gen が現在の m.findGen と一致しない場合、その結果は入力中に
+// 上書きされた古いクエリのものなので Update 側で破棄する。
+type findResultsMsg struct {
+	gen     int
+	results []grepMatch
+}
+
+const (
+	minFindQueryLen   = 2       // これ未満の文字数では検索を開始しない (ノイズ/負荷対策)
+	maxGrepFiles      = 3000    // 1 クエリあたり中身を読みに行く最大ファイル数
+	maxGrepLineBytes  = 1 << 20 // 1 行あたりの読み取り上限 (異常に長い行のスキップ用)
+	maxGrepFileSize   = 2 << 20 // これを超えるファイルはスキップ (生成物/バイナリ対策)
+	maxGrepResultsCap = 500     // 表示前の中間結果の上限 (メモリ/ソートコスト対策)
+	maxGrepResultsTop = 8       // 実際に表示する上位件数
+)
+
+// findFilesCmd は candidates のファイル内容を query であいまい検索する tea.Cmd を
+// 返す。bubbletea が別 goroutine で実行するため、UI をブロックしない。
+func findFilesCmd(candidates []string, query string, gen int) tea.Cmd {
+	return func() tea.Msg {
+		return findResultsMsg{gen: gen, results: grepCandidates(query, candidates)}
+	}
+}
+
+// grepCandidates は candidates の各ファイルを行単位で読み、query に (大小無視の
+// あいまい一致で) マッチする行を集めてスコア降順に返す。バイナリらしきファイル
+// (先頭付近に NUL バイトを含む) や巨大すぎるファイルはスキップする。
+func grepCandidates(query string, candidates []string) []grepMatch {
+	query = strings.TrimSpace(query)
+	if len([]rune(query)) < minFindQueryLen {
+		return nil
+	}
+	var results []grepMatch
+	scanned := 0
+	for _, path := range candidates {
+		if scanned >= maxGrepFiles || len(results) >= maxGrepResultsCap {
+			break
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() || info.Size() == 0 || info.Size() > maxGrepFileSize {
+			continue
+		}
+		scanned++
+
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64*1024), maxGrepLineBytes)
+		lineNo := 0
+		for sc.Scan() {
+			lineNo++
+			line := sc.Text()
+			if lineNo == 1 && strings.ContainsRune(line, 0) {
+				break // バイナリファイルらしいので以降の行は読まない
+			}
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			if score, ok := fuzzyScore(query, trimmed); ok {
+				results = append(results, grepMatch{path: path, line: lineNo, text: trimmed, score: score})
+				if len(results) >= maxGrepResultsCap {
+					break
+				}
+			}
+		}
+		f.Close()
+	}
+	sort.SliceStable(results, func(i, j int) bool {
+		return results[i].score > results[j].score
+	})
+	if len(results) > maxGrepResultsTop {
+		results = results[:maxGrepResultsTop]
+	}
+	return results
+}
+
 // ---- TUI Model ----
 
 type Mode int
@@ -1644,6 +1861,34 @@ type Model struct {
 	// タブを閉じる/新規タブを開く操作は一旦フラグに立てて App 側に処理を委譲する。
 	wantClose       bool   // true のとき、このタブを閉じてよい (App が処理し、最後の 1 枚ならアプリごと終了)
 	pendingOpenPath string // ":e" (ModeOpenFile) で確定したパス。空でなければ App が新規タブとして開く
+	pendingOpenLine string // ":e" 経由で指定された、開いた直後にカーソルを合わせたい行テキスト (Find in Files 用。空なら無視)
+
+	openFileCandidates []string // ModeOpenFile 突入時に収集した cwd 相対のファイル一覧 (あいまい検索対象)
+	openFileSel        int      // openFileMatches() の結果に対する選択インデックス
+
+	// "g" (Find in Files) — ディレクトリ配下のファイル内容をあいまい検索するピッカー。
+	findFiles      bool        // ピッカー表示中かどうか
+	findQuery      string      // 検索クエリ
+	findCursor     int         // findQuery 内のカーソル (rune index)
+	findCandidates []string    // 検索対象ファイル一覧 (findFiles 突入時に収集)
+	findResults    []grepMatch // 直近の検索結果 (非同期に更新される)
+	findSel        int         // findResults に対する選択インデックス
+	findGen        int         // 検索クエリの世代。古い非同期結果を破棄するために使う
+	findBusy       bool        // 検索コマンド実行中かどうか
+}
+
+// fuzzyMatch は fuzzyFilter の結果 1 件分 (候補文字列とスコア)。
+type fuzzyMatch struct {
+	text  string
+	score int
+}
+
+// grepMatch は Find in Files 1 件分のヒット (ファイル / 行番号 / 行テキスト)。
+type grepMatch struct {
+	path  string
+	line  int
+	text  string
+	score int
 }
 
 // modalActive は、フローティングモーダルや検索/EasyMotion など、キー入力を
@@ -1651,7 +1896,7 @@ type Model struct {
 // "Q" などグローバル操作は、これが false の間だけ割り込む。
 func (m Model) modalActive() bool {
 	return m.splash || m.confirmNoSignature || m.confirmQuit || m.confirmFoldPersist ||
-		m.searching || m.emojiPicker || m.linkPicker || m.headerLevelPicker ||
+		m.searching || m.emojiPicker || m.linkPicker || m.headerLevelPicker || m.findFiles ||
 		m.todoMode != todoHidden || m.easyMotion || m.mode != ModeNormal
 }
 
@@ -3104,6 +3349,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.msgIsErr = true
 		}
 		return m, nil
+	case findResultsMsg:
+		// 入力中に上書きされた古いクエリの結果は破棄する。
+		if msg.gen == m.findGen {
+			m.findResults = msg.results
+			m.findBusy = false
+			m.findSel = 0
+		}
+		return m, nil
 	case tea.MouseMsg:
 		return m.updateMouse(msg)
 	case tea.KeyMsg:
@@ -3124,6 +3377,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.emojiPicker {
 			return m.updateEmojiPicker(msg)
+		}
+		if m.findFiles {
+			return m.updateFindFiles(msg)
 		}
 		if m.linkPicker {
 			return m.updateLinkPicker(msg)
@@ -3164,7 +3420,7 @@ func (m Model) updateSplash(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // スプラッシュ・モーダル・編集モード中は無視する。
 func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.splash || m.confirmNoSignature || m.confirmQuit || m.confirmFoldPersist ||
-		m.searching || m.emojiPicker || m.linkPicker || m.headerLevelPicker || m.mode != ModeNormal {
+		m.searching || m.emojiPicker || m.linkPicker || m.headerLevelPicker || m.findFiles || m.mode != ModeNormal {
 		if m.hoverNode != nil {
 			m.hoverNode = nil
 		}
@@ -3853,13 +4109,38 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case ":":
-		// ファイルを開く (vim の :e 相当)。パスは bash 風の Tab 補完に対応する。
+		// ファイルを開く (vim の :e 相当)。パスは bash 風の Tab 補完と、
+		// fzf 風のあいまい検索 (↑/↓ で候補選択) の両方に対応する。
 		// 実際のタブ生成/切り替えは App 側 (pendingOpenPath) が行う。
 		m.mode = ModeOpenFile
 		m.input = ""
 		m.inputCursor = 0
 		m.inputAnchor = -1
 		m.resetInputHistory()
+		m.message = ""
+		if wd, err := os.Getwd(); err == nil {
+			m.openFileCandidates = gatherFileCandidates(wd)
+		} else {
+			m.openFileCandidates = nil
+		}
+		m.openFileSel = 0
+		return m, nil
+
+	case "g":
+		// Find in Files (rg + fzf 相当)。ディレクトリ配下のファイル内容を
+		// あいまい検索し、ヒットした行から直接ファイルを開いてジャンプする。
+		m.findFiles = true
+		m.findQuery = ""
+		m.findCursor = 0
+		m.findResults = nil
+		m.findSel = 0
+		m.findGen++
+		m.findBusy = false
+		if wd, err := os.Getwd(); err == nil {
+			m.findCandidates = gatherFileCandidates(wd)
+		} else {
+			m.findCandidates = nil
+		}
 		m.message = ""
 		return m, nil
 
@@ -4182,6 +4463,15 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.mode == ModeOpenFile {
+			// あいまい検索候補が選択されていれば入力テキストより優先する
+			// (fzf の Enter と同じ挙動)。候補が無ければ入力テキストをそのまま使う。
+			if matches := m.openFileMatches(m.input); len(matches) > 0 {
+				sel := m.openFileSel
+				if sel < 0 || sel >= len(matches) {
+					sel = 0
+				}
+				text = matches[sel].text
+			}
 			if text == "" {
 				m.message = "Filename required"
 				m.msgIsErr = true
@@ -4322,11 +4612,28 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		clearSel()
 
 	case "up", "ctrl+p":
+		// Open File モーダルでは、単一行のパス入力より あいまい検索候補リストの
+		// 選択移動の方が有用なため、上下キーを候補選択に転用する。
+		if m.mode == ModeOpenFile {
+			if n := len(m.openFileMatches(m.input)); n > 0 {
+				m.openFileSel--
+				if m.openFileSel < 0 {
+					m.openFileSel = n - 1
+				}
+			}
+			return m, nil
+		}
 		// 単一行入力では行頭へ、複数行入力では列を保ったまま前行へ移動 (最初の行では行頭へ)。
 		m.inputCursor = vertCursor(-1)
 		clearSel()
 
 	case "down", "ctrl+n":
+		if m.mode == ModeOpenFile {
+			if n := len(m.openFileMatches(m.input)); n > 0 {
+				m.openFileSel = (m.openFileSel + 1) % n
+			}
+			return m, nil
+		}
 		// 単一行入力では行末へ、複数行入力では列を保ったまま次行へ移動 (最終行では行末へ)。
 		m.inputCursor = vertCursor(1)
 		clearSel()
@@ -4689,6 +4996,96 @@ func (m Model) updateHeaderLevelPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// restartFindSearch は findQuery の変更後に呼び、選択位置をリセットして
+// (クエリが短すぎる場合を除き) 新しい非同期検索コマンドを発行する。
+// findGen をインクリメントすることで、後から届く古いクエリの結果を
+// findResultsMsg 側で破棄できるようにする。
+func (m Model) restartFindSearch() (tea.Model, tea.Cmd) {
+	m.findGen++
+	m.findSel = 0
+	if len([]rune(strings.TrimSpace(m.findQuery))) < minFindQueryLen {
+		m.findResults = nil
+		m.findBusy = false
+		return m, nil
+	}
+	m.findBusy = true
+	return m, findFilesCmd(m.findCandidates, m.findQuery, m.findGen)
+}
+
+// updateFindFiles handles key input for the "Find in Files" picker (g キー)。
+// クエリ入力は非同期の grepCandidates 検索をトリガーし (findResultsMsg で結果を
+// 受け取る)、↑/↓ で結果を選択、Enter で選択行のファイルを開いてその行へジャンプする。
+func (m Model) updateFindFiles(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "ctrl+c":
+		m.findFiles = false
+		m.findQuery = ""
+		m.findResults = nil
+		m.findBusy = false
+		m.message = ""
+		return m, nil
+
+	case "enter":
+		if len(m.findResults) == 0 {
+			return m, nil
+		}
+		sel := m.findSel
+		if sel < 0 || sel >= len(m.findResults) {
+			sel = 0
+		}
+		hit := m.findResults[sel]
+		m.findFiles = false
+		m.findQuery = ""
+		m.findResults = nil
+		m.findBusy = false
+		m.message = ""
+		// 実際にタブを開き該当行へ移動する処理は App 側 (pendingOpenPath /
+		// pendingOpenLine) が行う。
+		m.pendingOpenPath = hit.path
+		m.pendingOpenLine = hit.text
+		return m, nil
+
+	case "up", "ctrl+p":
+		if n := len(m.findResults); n > 0 {
+			m.findSel--
+			if m.findSel < 0 {
+				m.findSel = n - 1
+			}
+		}
+		return m, nil
+
+	case "down", "ctrl+n":
+		if n := len(m.findResults); n > 0 {
+			m.findSel = (m.findSel + 1) % n
+		}
+		return m, nil
+
+	case "backspace", "ctrl+h":
+		if r := []rune(m.findQuery); len(r) > 0 {
+			m.findQuery = string(r[:len(r)-1])
+			m.findCursor = len([]rune(m.findQuery))
+		}
+		return m.restartFindSearch()
+
+	default:
+		if len(msg.Runes) > 0 {
+			var sb strings.Builder
+			for _, r := range msg.Runes {
+				if r == 0 || r == '\ufeff' {
+					continue
+				}
+				sb.WriteRune(r)
+			}
+			if sb.Len() > 0 {
+				m.findQuery += sb.String()
+				m.findCursor = len([]rune(m.findQuery))
+				return m.restartFindSearch()
+			}
+		}
+		return m, nil
+	}
+}
+
 // updateConfirmNoSignature handles key input for the "no LimnFlow signature"
 // warning modal shown right after opening a file without the signature.
 // y/Y continues editing; n/N/Esc/q/Ctrl+C closes this tab without touching the file.
@@ -4779,6 +5176,38 @@ func flattenAll(root *Node) []*Node {
 	}
 	visit(root)
 	return out
+}
+
+// jumpToNodeText は text を含む最初のノードへカーソルを移動する。折り畳まれた
+// 祖先があれば展開する。見つかれば true を返す。Find in Files でジャンプ先の
+// ノードを特定するために使う。text は grep 結果の生の Markdown 行 (先頭に
+// "# " や "- " 等のマーカーを含みうる) を想定しており、parseMarkdown が
+// マーカーを取り除いた後の Node.Text と比較できるよう同様に取り除く。
+func (m *Model) jumpToNodeText(text string) bool {
+	if m.root == nil {
+		return false
+	}
+	target := strings.TrimSpace(text)
+	target = strings.TrimLeft(target, "#")
+	target = strings.TrimPrefix(target, " ")
+	if strings.HasPrefix(target, "- ") || strings.HasPrefix(target, "* ") {
+		target = target[2:]
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	for _, n := range flattenAll(m.root) {
+		if strings.Contains(n.Text, target) {
+			for p := n.Parent; p != nil; p = p.Parent {
+				p.Expanded = true
+			}
+			m.buildFlat()
+			m.moveCursorTo(n)
+			return true
+		}
+	}
+	return false
 }
 
 // collapseTempExpanded re-folds every node previously unfolded by the search,
@@ -5437,7 +5866,7 @@ func (m Model) buildModal() string {
 		hint = "Enter: save  Tab: complete path  Esc: cancel"
 	case ModeOpenFile:
 		title = "Open File (:e) — enter path"
-		hint = "Enter: open  Tab: complete path  Esc: cancel"
+		hint = "Enter: open  ↑/↓: select  Tab: complete path  Esc: cancel"
 	}
 	if hint == "" {
 		hint = "Enter: confirm  Alt+Enter/Ctrl+J: newline  Esc: cancel  Ctrl+\\: emoji  Ctrl+z/y: undo/redo"
@@ -5447,7 +5876,32 @@ func (m Model) buildModal() string {
 	inputLine := renderInput(m.input, m.inputCursor, m.inputAnchor, inputTextStyle)
 	hintLine := dimStyle.Render(hint)
 
-	content := titleLine + "\n" + inputLine + "\n" + hintLine
+	middle := inputLine
+	if m.mode == ModeOpenFile {
+		if matches := m.openFileMatches(m.input); len(matches) > 0 {
+			sel := m.openFileSel
+			if sel < 0 || sel >= len(matches) {
+				sel = 0
+			}
+			listW := confirmInnerW
+			var lines []string
+			for i, mt := range matches {
+				line := ansi.Truncate(mt.text, listW, "…")
+				if lipgloss.Width(line) < listW {
+					line += strings.Repeat(" ", listW-lipgloss.Width(line))
+				}
+				if i == sel {
+					line = selectedStyle.Render(line)
+				} else {
+					line = dimStyle.Render(line)
+				}
+				lines = append(lines, line)
+			}
+			middle = inputLine + "\n" + strings.Join(lines, "\n")
+		}
+	}
+
+	content := titleLine + "\n" + middle + "\n" + hintLine
 	renderW := innerW
 	if m.mode == ModeSaveAs || m.mode == ModeOpenFile {
 		renderW = confirmInnerW
@@ -5702,6 +6156,55 @@ func (m Model) buildLinkPicker() string {
 	return modalBorderStyle.Width(innerW).Render(content)
 }
 
+// buildFindFilesPicker renders the "Find in Files" (g キー) オーバーレイ。
+// 入力欄 + 非同期検索結果のリスト (ファイルパス:行番号 + 一致行) を表示する。
+func (m Model) buildFindFilesPicker() string {
+	modalW := m.width * 3 / 4
+	if modalW < 50 {
+		modalW = 50
+	}
+	if modalW > m.width-4 {
+		modalW = m.width - 4
+	}
+	innerW := modalW - 4
+	if innerW < 30 {
+		innerW = 30
+	}
+
+	titleLine := inputLabelStyle.Render("Find in Files (g)")
+	queryLine := renderInput(m.findQuery, m.findCursor, -1, inputTextStyle)
+
+	var body strings.Builder
+	switch {
+	case len([]rune(strings.TrimSpace(m.findQuery))) < minFindQueryLen:
+		body.WriteString(dimStyle.Render(fmt.Sprintf("Type at least %d characters…", minFindQueryLen)))
+	case m.findBusy && len(m.findResults) == 0:
+		body.WriteString(dimStyle.Render("Searching…"))
+	case len(m.findResults) == 0:
+		body.WriteString(dimStyle.Render("No matches"))
+	default:
+		for i, r := range m.findResults {
+			loc := fmt.Sprintf("%s:%d", r.path, r.line)
+			line := loc + "  " + r.text
+			truncated := ansi.Truncate(line, innerW, "…")
+			if lipgloss.Width(truncated) < innerW {
+				truncated += strings.Repeat(" ", innerW-lipgloss.Width(truncated))
+			}
+			if i == m.findSel {
+				truncated = selectedStyle.Render(truncated)
+			}
+			body.WriteString(truncated)
+			if i < len(m.findResults)-1 {
+				body.WriteString("\n")
+			}
+		}
+	}
+
+	hintLine := dimStyle.Render("↑↓: select   Enter: open   Esc: cancel")
+	content := titleLine + "\n" + queryLine + "\n" + body.String() + "\n" + hintLine
+	return modalBorderStyle.Width(innerW).Render(content)
+}
+
 // buildEmojiPicker renders the emoji picker overlay shown above the edit
 // modal when toggled with Ctrl+\. Selected cell is highlighted.
 func (m Model) buildEmojiPicker() string {
@@ -5930,7 +6433,7 @@ func (m Model) View() string {
 	var sb strings.Builder
 
 	// ── Help bar (rendered first to measure actual line count) ──
-	helpText := "j/k:move  f:jump  Shift+↑↓/J/K:select  ^j/^k:reorder  ^h/^l:out/in  y:copy  Y:md-copy  p:paste(child)  P:paste(sibling)  o/Tab:child  a/Enter:sibling  i:edit  d:delete  u:undo  ^r:redo  Space:toggle/preview  alt+o:open link  /:search  n/N:next/prev  s:save  L:load  R:mmap  F:focus  ::open file  ]/[:switch tab  q:quit  Q:quit all"
+	helpText := "j/k:move  f:jump  Shift+↑↓/J/K:select  ^j/^k:reorder  ^h/^l:out/in  y:copy  Y:md-copy  p:paste(child)  P:paste(sibling)  o/Tab:child  a/Enter:sibling  i:edit  d:delete  u:undo  ^r:redo  Space:toggle/preview  alt+o:open link  /:search  n/N:next/prev  s:save  L:load  R:mmap  F:focus  ::open file  g:find in files  ]/[:switch tab  q:quit  Q:quit all"
 	helpRendered := helpStyle.Width(m.width).Render(helpText)
 	helpLines := strings.Count(helpRendered, "\n") + 1
 
@@ -6295,6 +6798,13 @@ func (m Model) applyModal(bg string) string {
 		imeCursorRow.Store(0)
 		imeCursorCol.Store(0)
 		return overlayCenter(bg, m.buildHeaderLevelPicker(), m.width, m.height)
+	}
+	if m.findFiles {
+		// Find in Files は入力欄を持つが、IME 変換パネル位置調整までは行わない
+		// (検索クエリは基本 ASCII/コード片が中心のため、他のモーダルほど重要でない)。
+		imeCursorRow.Store(0)
+		imeCursorCol.Store(0)
+		return overlayCenter(bg, m.buildFindFilesPicker(), m.width, m.height)
 	}
 	if !m.confirmQuit && !m.confirmFoldPersist && !m.confirmNoSignature && m.mode != ModeInsertChild && m.mode != ModeInsertSibling && m.mode != ModeEdit && m.mode != ModeSaveAs && m.mode != ModeOpenFile {
 		imeCursorRow.Store(0)
@@ -6891,7 +7401,7 @@ func (m Model) renderMmap() string {
 	var sb strings.Builder
 
 	// ── ヘルプバー ──
-	helpText := "j/k:up/down  f:jump  J/K:select  h/l(←/→):parent/child  ^h/^l:out/in  y:copy  Y:md-copy  p/P:paste  d:delete  alt+←↑↓→:pan  Space:toggle  alt+o:open link  /:search  n/N:next/prev  s:save  R:tree mode  ::open file  ]/[:switch tab  q:quit  Q:quit all"
+	helpText := "j/k:up/down  f:jump  J/K:select  h/l(←/→):parent/child  ^h/^l:out/in  y:copy  Y:md-copy  p/P:paste  d:delete  alt+←↑↓→:pan  Space:toggle  alt+o:open link  /:search  n/N:next/prev  s:save  R:tree mode  ::open file  g:find in files  ]/[:switch tab  q:quit  Q:quit all"
 	helpRendered := helpStyle.Width(m.width).Render(helpText)
 	helpLines := strings.Count(helpRendered, "\n") + 1
 
@@ -7351,7 +7861,9 @@ func (a App) anyModified() bool {
 // そのパスに紐付ける。読み込みに失敗した場合は、コマンドを実行した
 // 側のタブ (呼び出し時点の a.active) にエラーメッセージを出し、タブは
 // 増やさない。
-func (a *App) openFile(path string) {
+// targetLine が空でなければ、開いた (または既に開いていた) タブの中から
+// そのテキストを含むノードを探してカーソルを合わせる (Find in Files 用)。
+func (a *App) openFile(path, targetLine string) {
 	if path == "" {
 		return
 	}
@@ -7362,6 +7874,9 @@ func (a *App) openFile(path string) {
 			}
 			if tabAbs, err := filepath.Abs(t.filename); err == nil && tabAbs == absPath {
 				a.active = i
+				if targetLine != "" {
+					a.tabs[i].jumpToNodeText(targetLine)
+				}
 				return
 			}
 		}
@@ -7378,6 +7893,9 @@ func (a *App) openFile(path string) {
 		}
 	}
 	newTab.buildFlat()
+	if targetLine != "" {
+		newTab.jumpToNodeText(targetLine)
+	}
 	a.tabs = append(a.tabs, newTab)
 	a.active = len(a.tabs) - 1
 }
@@ -7399,9 +7917,11 @@ func (a App) afterTabUpdate(updated tea.Model, cmd tea.Cmd) (tea.Model, tea.Cmd)
 
 	if newTab.pendingOpenPath != "" {
 		path := newTab.pendingOpenPath
+		line := newTab.pendingOpenLine
 		newTab.pendingOpenPath = ""
+		newTab.pendingOpenLine = ""
 		a.tabs[a.active] = newTab
-		a.openFile(path)
+		a.openFile(path, line)
 		return a, nil
 	}
 
