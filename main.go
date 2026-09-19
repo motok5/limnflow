@@ -7031,6 +7031,22 @@ func (m Model) buildSubtreeLines(n *Node, mirror bool, ghost *mmapGhost, cursorP
 		return w
 	}
 
+	// contPrefix は複数行ノードの2行目以降・画像プレビュー行で使う継続インデントを返す。
+	// prefix (祖先の縦線) はそのまま保持し、自ノード分の接続だけ conn に応じて
+	// "│   " (兄弟がまだ続く) / "    " (自分が最後の兄弟) に差し替える。
+	// 幅は prefix+conn と常に同じになるため、単純な空白パディングと置き換えても
+	// レイアウト崩れは起きない。
+	contPrefix := func(prefix, conn string) string {
+		switch conn {
+		case "├── ":
+			return prefix + "│   "
+		case "└── ":
+			return prefix + "    "
+		default:
+			return strings.Repeat(" ", lipgloss.Width(prefix)+lipgloss.Width(conn))
+		}
+	}
+
 	// emitNode は node のテキストを行ごとに展開して lines に追加する。
 	// prefix, conn はツリー描画用の接続文字列 (非 mirror 時は左側、mirror 時は反転して右側)。
 	// 複数行ノードの 2 行目以降は prefix+conn と同幅の空白でインデントする。
@@ -7136,7 +7152,7 @@ func (m Model) buildSubtreeLines(n *Node, mirror bool, ghost *mmapGhost, cursorP
 				if li == 0 {
 					rightPrefix = mirrorPrefix(conn) + mirrorPrefix(prefix)
 				} else {
-					rightPrefix = strings.Repeat(" ", prefW)
+					rightPrefix = mirrorPrefix(contPrefix(prefix, conn))
 				}
 				if useEasyMotionRender {
 					// mirror: テキストと右側コネクタの境界にバッジを差し込む。
@@ -7157,7 +7173,7 @@ func (m Model) buildSubtreeLines(n *Node, mirror bool, ghost *mmapGhost, cursorP
 				if li == 0 {
 					leftPrefix = prefix + conn
 				} else {
-					leftPrefix = strings.Repeat(" ", prefW)
+					leftPrefix = contPrefix(prefix, conn)
 				}
 				if useEasyMotionRender {
 					preBadge = leftPrefix
@@ -7202,16 +7218,22 @@ func (m Model) buildSubtreeLines(n *Node, mirror bool, ghost *mmapGhost, cursorP
 		prefW := lipgloss.Width(prefix) + lipgloss.Width(conn)
 		if mirror {
 			totalW := firstLineWidth(node) + prefW
+			connStr := mirrorPrefix(contPrefix(prefix, conn))
 			for _, il := range imgLines {
 				if imgW < totalW {
-					lines = append(lines, il+strings.Repeat(" ", totalW-imgW))
+					gap := totalW - imgW
+					if gap >= prefW {
+						lines = append(lines, il+strings.Repeat(" ", gap-prefW)+connStr)
+					} else {
+						lines = append(lines, il+strings.Repeat(" ", gap))
+					}
 				} else {
 					lines = append(lines, il)
 				}
 				lineNodes = append(lineNodes, node)
 			}
 		} else {
-			pad := strings.Repeat(" ", prefW)
+			pad := contPrefix(prefix, conn)
 			for _, il := range imgLines {
 				lines = append(lines, pad+il)
 				lineNodes = append(lineNodes, node)
