@@ -1521,6 +1521,7 @@ const (
 	ModeInsertSibling
 	ModeEdit
 	ModeSaveAs
+	ModeOpenFile
 )
 
 // ViewMode は表示レイアウトの種類を表す。
@@ -1638,6 +1639,20 @@ type Model struct {
 	easyLabelLen       int              // EasyMotion: 各ラベルの長さ (1 または 2)
 	easyLabels         map[string]*Node // EasyMotion: ラベル文字列 → 対象ノード
 	treeCenterCursor   bool             // tree モードでカーソルを画面中央に追従させるモード (z でトグル)
+
+	// マルチタブ (App) 連携用。Model 自体はタブの存在を知らないため、
+	// タブを閉じる/新規タブを開く操作は一旦フラグに立てて App 側に処理を委譲する。
+	wantClose       bool   // true のとき、このタブを閉じてよい (App が処理し、最後の 1 枚ならアプリごと終了)
+	pendingOpenPath string // ":e" (ModeOpenFile) で確定したパス。空でなければ App が新規タブとして開く
+}
+
+// modalActive は、フローティングモーダルや検索/EasyMotion など、キー入力を
+// 専有するオーバーレイが表示中かどうかを返す。App 側のタブ切り替え / ":e" /
+// "Q" などグローバル操作は、これが false の間だけ割り込む。
+func (m Model) modalActive() bool {
+	return m.splash || m.confirmNoSignature || m.confirmQuit || m.confirmFoldPersist ||
+		m.searching || m.emojiPicker || m.linkPicker || m.headerLevelPicker ||
+		m.todoMode != todoHidden || m.easyMotion || m.mode != ModeNormal
 }
 
 const (
@@ -1729,6 +1744,9 @@ var (
 	helpStyle               lipgloss.Style
 	errStyle                lipgloss.Style
 	okStyle                 lipgloss.Style
+	tabBarStyle             lipgloss.Style
+	tabActiveStyle          lipgloss.Style
+	tabInactiveStyle        lipgloss.Style
 )
 
 // theme は配色テーマのカラースロット定義。
@@ -1896,6 +1914,20 @@ func applyTheme(t theme) {
 
 	okStyle = lipgloss.NewStyle().
 		Foreground(colorSuccess)
+
+	tabBarStyle = lipgloss.NewStyle().
+		Background(colorSurface0)
+
+	tabActiveStyle = lipgloss.NewStyle().
+		Background(colorMain).
+		Foreground(colorBase).
+		Bold(true).
+		Padding(0, 1)
+
+	tabInactiveStyle = lipgloss.NewStyle().
+		Background(colorSurface0).
+		Foreground(colorSubtext).
+		Padding(0, 1)
 
 	// スプラッシュロゴ / きらめきの色はテーマ側で定義された波形を採用する。
 	splashLogoColors = t.SplashLogo
@@ -3121,7 +3153,8 @@ func (m Model) updateSplash(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.splash = false
 		return m, nil
 	case "n", "N", "esc", "q", "ctrl+c":
-		return m, tea.Quit
+		m.wantClose = true
+		return m, nil
 	}
 	return m, nil
 }
@@ -3580,7 +3613,8 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.message = ""
 			return m, nil
 		}
-		return m, tea.Quit
+		m.wantClose = true
+		return m, nil
 
 	case "up", "k":
 		if m.viewMode == ViewModeMmap {
@@ -3817,6 +3851,17 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.message = "Saved → " + m.filename
 			m.msgIsErr = false
 		}
+
+	case ":":
+		// ファイルを開く (vim の :e 相当)。パスは bash 風の Tab 補完に対応する。
+		// 実際のタブ生成/切り替えは App 側 (pendingOpenPath) が行う。
+		m.mode = ModeOpenFile
+		m.input = ""
+		m.inputCursor = 0
+		m.inputAnchor = -1
+		m.resetInputHistory()
+		m.message = ""
+		return m, nil
 
 	case "L":
 		// Load
@@ -4136,6 +4181,21 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.resetInputHistory()
 			return m, nil
 		}
+		if m.mode == ModeOpenFile {
+			if text == "" {
+				m.message = "Filename required"
+				m.msgIsErr = true
+				return m, nil
+			}
+			// 実際にタブを開く処理は Model の外 (App) が pendingOpenPath を見て行う。
+			m.pendingOpenPath = expandTilde(text)
+			m.mode = ModeNormal
+			m.input = ""
+			m.inputCursor = 0
+			m.inputAnchor = -1
+			m.resetInputHistory()
+			return m, nil
+		}
 		if text != "" {
 			m.pushHistory()
 			m.modified = true
@@ -4366,11 +4426,11 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+v":
 		text, err := readSystemClipboard()
 		if err == nil && text != "" {
-			// 改行を保持する (Save As 入力時のみ改行を空白に潰す)。
+			// 改行を保持する (Save As / Open File 入力時のみ改行を空白に潰す)。
 			text = strings.ReplaceAll(text, "\r\n", "\n")
 			text = strings.ReplaceAll(text, "\r", "\n")
 			switch {
-			case m.mode == ModeSaveAs:
+			case m.mode == ModeSaveAs, m.mode == ModeOpenFile:
 				text = strings.ReplaceAll(text, "\n", " ")
 			default:
 				if rows, ok := detectTSV(text); ok {
@@ -4396,10 +4456,10 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "tab":
-		// Save As モーダル中の bash 風パス補完。
+		// Save As / Open File モーダル中の bash 風パス補完。
 		// カーソル直前のテキストをパスとみなして補完し、補完結果に置換する。
 		// それ以外のモードでは tab を通常文字としては扱わず無視する。
-		if m.mode != ModeSaveAs {
+		if m.mode != ModeSaveAs && m.mode != ModeOpenFile {
 			return m, nil
 		}
 		runes := []rune(m.input)
@@ -4631,7 +4691,7 @@ func (m Model) updateHeaderLevelPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 // updateConfirmNoSignature handles key input for the "no LimnFlow signature"
 // warning modal shown right after opening a file without the signature.
-// y/Y continues editing; n/N/Esc/q/Ctrl+C quits without touching the file.
+// y/Y continues editing; n/N/Esc/q/Ctrl+C closes this tab without touching the file.
 func (m Model) updateConfirmNoSignature(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y", "enter":
@@ -4639,17 +4699,19 @@ func (m Model) updateConfirmNoSignature(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.message = ""
 		return m, nil
 	case "n", "N", "esc", "q", "ctrl+c":
-		return m, tea.Quit
+		m.wantClose = true
+		return m, nil
 	}
 	return m, nil
 }
 
 // updateConfirmQuit handles key input while the discard-confirmation modal is
-// shown. y/Y quits without saving; n/N/Esc/q cancels and returns to editing.
+// shown. y/Y closes this tab without saving; n/N/Esc/q cancels and returns to editing.
 func (m Model) updateConfirmQuit(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y":
-		return m, tea.Quit
+		m.wantClose = true
+		return m, nil
 	case "n", "N", "esc", "q", "ctrl+c":
 		m.confirmQuit = false
 		m.message = ""
@@ -4846,8 +4908,8 @@ func (m Model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 // updateConfirmFoldPersist handles key input for the fold-state persistence
-// prompt. y/Y saves with [FOLD] tags and quits; n/N quits without saving;
-// Esc (or q) returns to editing.
+// prompt. y/Y saves with [FOLD] tags and closes the tab; n/N closes without
+// saving; Esc (or q) returns to editing.
 func (m Model) updateConfirmFoldPersist(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y":
@@ -4857,9 +4919,11 @@ func (m Model) updateConfirmFoldPersist(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.msgIsErr = true
 			return m, nil
 		}
-		return m, tea.Quit
+		m.wantClose = true
+		return m, nil
 	case "n", "N":
-		return m, tea.Quit
+		m.wantClose = true
+		return m, nil
 	case "esc", "q", "ctrl+c":
 		m.confirmFoldPersist = false
 		m.message = ""
@@ -5319,7 +5383,7 @@ func (m Model) buildModal() string {
 	// 横幅を画面幅の半分 (最低 28 カラム) に抑える。ノード編集モーダルは
 	// 長文編集のためフル幅のまま。
 	confirmInnerW := innerW
-	if m.confirmQuit || m.confirmFoldPersist || m.confirmNoSignature || m.mode == ModeSaveAs {
+	if m.confirmQuit || m.confirmFoldPersist || m.confirmNoSignature || m.mode == ModeSaveAs || m.mode == ModeOpenFile {
 		halfW := m.width / 2
 		if halfW < 28 {
 			halfW = 28
@@ -5335,7 +5399,7 @@ func (m Model) buildModal() string {
 	if m.confirmNoSignature {
 		titleLine := inputLabelStyle.Render("No LimnFlow signature")
 		bodyLine := inputTextStyle.Render("This file may not be LimnFlow-compatible; data could be corrupted. Continue editing?")
-		hintLine := dimStyle.Render("y/Enter: edit anyway   n/Esc: quit")
+		hintLine := dimStyle.Render("y/Enter: edit anyway   n/Esc: close tab")
 		content := titleLine + "\n" + bodyLine + "\n" + hintLine
 		return confirmModalBorderStyle.Width(confirmInnerW).Render(content)
 	}
@@ -5344,8 +5408,8 @@ func (m Model) buildModal() string {
 	// y/n ヒントだけを表示する。
 	if m.confirmQuit {
 		titleLine := inputLabelStyle.Render("Unsaved changes")
-		bodyLine := inputTextStyle.Render("Discard changes and quit?")
-		hintLine := dimStyle.Render("y: discard & quit   n/Esc: keep editing")
+		bodyLine := inputTextStyle.Render("Discard changes and close this tab?")
+		hintLine := dimStyle.Render("y: discard & close   n/Esc: keep editing")
 		content := titleLine + "\n" + bodyLine + "\n" + hintLine
 		return confirmModalBorderStyle.Width(confirmInnerW).Render(content)
 	}
@@ -5355,7 +5419,7 @@ func (m Model) buildModal() string {
 	if m.confirmFoldPersist {
 		titleLine := inputLabelStyle.Render("Fold state changed")
 		bodyLine := inputTextStyle.Render("Persist fold state with [FOLD] tags?")
-		hintLine := dimStyle.Render("y: save & quit   n: quit without saving   Esc: keep editing")
+		hintLine := dimStyle.Render("y: save & close   n: close without saving   Esc: keep editing")
 		content := titleLine + "\n" + bodyLine + "\n" + hintLine
 		return infoModalBorderStyle.Width(confirmInnerW).Render(content)
 	}
@@ -5371,6 +5435,9 @@ func (m Model) buildModal() string {
 	case ModeSaveAs:
 		title = "Save As — enter filename"
 		hint = "Enter: save  Tab: complete path  Esc: cancel"
+	case ModeOpenFile:
+		title = "Open File (:e) — enter path"
+		hint = "Enter: open  Tab: complete path  Esc: cancel"
 	}
 	if hint == "" {
 		hint = "Enter: confirm  Alt+Enter/Ctrl+J: newline  Esc: cancel  Ctrl+\\: emoji  Ctrl+z/y: undo/redo"
@@ -5382,7 +5449,7 @@ func (m Model) buildModal() string {
 
 	content := titleLine + "\n" + inputLine + "\n" + hintLine
 	renderW := innerW
-	if m.mode == ModeSaveAs {
+	if m.mode == ModeSaveAs || m.mode == ModeOpenFile {
 		renderW = confirmInnerW
 	}
 	return modalBorderStyle.Width(renderW).Render(content)
@@ -5863,7 +5930,7 @@ func (m Model) View() string {
 	var sb strings.Builder
 
 	// ── Help bar (rendered first to measure actual line count) ──
-	helpText := "j/k:move  f:jump  Shift+↑↓/J/K:select  ^j/^k:reorder  ^h/^l:out/in  y:copy  Y:md-copy  p:paste(child)  P:paste(sibling)  o/Tab:child  a/Enter:sibling  i:edit  d:delete  u:undo  ^r:redo  Space:toggle/preview  alt+o:open link  /:search  n/N:next/prev  s:save  L:load  R:mmap  F:focus  q:quit"
+	helpText := "j/k:move  f:jump  Shift+↑↓/J/K:select  ^j/^k:reorder  ^h/^l:out/in  y:copy  Y:md-copy  p:paste(child)  P:paste(sibling)  o/Tab:child  a/Enter:sibling  i:edit  d:delete  u:undo  ^r:redo  Space:toggle/preview  alt+o:open link  /:search  n/N:next/prev  s:save  L:load  R:mmap  F:focus  ::open file  ]/[:switch tab  q:quit  Q:quit all"
 	helpRendered := helpStyle.Width(m.width).Render(helpText)
 	helpLines := strings.Count(helpRendered, "\n") + 1
 
@@ -5882,6 +5949,8 @@ func (m Model) View() string {
 		modeLabel = " [Editing]"
 	case ModeSaveAs:
 		modeLabel = " [Save As]"
+	case ModeOpenFile:
+		modeLabel = " [Open File]"
 	}
 	if m.focusRoot != nil {
 		modeLabel = " [Focus] " + modeLabel
@@ -6227,7 +6296,7 @@ func (m Model) applyModal(bg string) string {
 		imeCursorCol.Store(0)
 		return overlayCenter(bg, m.buildHeaderLevelPicker(), m.width, m.height)
 	}
-	if !m.confirmQuit && !m.confirmFoldPersist && !m.confirmNoSignature && m.mode != ModeInsertChild && m.mode != ModeInsertSibling && m.mode != ModeEdit && m.mode != ModeSaveAs {
+	if !m.confirmQuit && !m.confirmFoldPersist && !m.confirmNoSignature && m.mode != ModeInsertChild && m.mode != ModeInsertSibling && m.mode != ModeEdit && m.mode != ModeSaveAs && m.mode != ModeOpenFile {
 		imeCursorRow.Store(0)
 		imeCursorCol.Store(0)
 		return bg
@@ -6822,7 +6891,7 @@ func (m Model) renderMmap() string {
 	var sb strings.Builder
 
 	// ── ヘルプバー ──
-	helpText := "j/k:up/down  f:jump  J/K:select  h/l(←/→):parent/child  ^h/^l:out/in  y:copy  Y:md-copy  p/P:paste  d:delete  alt+←↑↓→:pan  Space:toggle  alt+o:open link  /:search  n/N:next/prev  s:save  R:tree mode  q:quit"
+	helpText := "j/k:up/down  f:jump  J/K:select  h/l(←/→):parent/child  ^h/^l:out/in  y:copy  Y:md-copy  p/P:paste  d:delete  alt+←↑↓→:pan  Space:toggle  alt+o:open link  /:search  n/N:next/prev  s:save  R:tree mode  ::open file  ]/[:switch tab  q:quit  Q:quit all"
 	helpRendered := helpStyle.Width(m.width).Render(helpText)
 	helpLines := strings.Count(helpRendered, "\n") + 1
 
@@ -6838,6 +6907,8 @@ func (m Model) renderMmap() string {
 	mmapModeLabel := " [Mmap]"
 	if m.mode == ModeSaveAs {
 		mmapModeLabel = " [Save As]"
+	} else if m.mode == ModeOpenFile {
+		mmapModeLabel = " [Open File]"
 	}
 	titleText := fmt.Sprintf(" LimnFlow – %s%s [H%d]%s", modifiedMark, mmapFilename, m.headerLevels, mmapModeLabel)
 	sb.WriteString(titleStyle.Width(m.width).MaxWidth(m.width).Render(titleText) + "\n")
@@ -7218,6 +7289,305 @@ func nodePath(n *Node) string {
 	return strings.Join(parts, " > ")
 }
 
+// ---- App (multi-tab wrapper) ----
+//
+// App は複数の Model (＝タブ、1 ファイルにつき 1 つの編集状態) を束ね、
+// 上部タブバーの描画と、タブ横断の操作 (":e" でのファイルオープン、
+// タブ切り替え、"Q" での全タブ終了確認) を担当する。個々のタブの編集
+// ロジックは一切変更せず、そのまま Model に委譲する。
+
+// tabHit はタブバー上のクリック判定範囲。col は [start, end) の半開区間。
+type tabHit struct {
+	start, end, idx int
+}
+
+// tabHitMap は直近に描画したタブバーのクリック判定表を保持するポインタ。
+// Model.hits と同じ理屈で、値レシーバの View() からでもポインタ越しに
+// 書き換えて次の Update (マウスクリック) に反映できるようにする。
+type tabHitMap struct {
+	hits []tabHit
+}
+
+type App struct {
+	tabs    []Model
+	active  int
+	width   int
+	height  int
+	tabHits *tabHitMap
+
+	confirmQuitAll bool // true のとき "Q" による全タブ終了の破棄確認モーダルを表示中
+}
+
+func newApp(initial Model) App {
+	return App{
+		tabs:    []Model{initial},
+		active:  0,
+		tabHits: &tabHitMap{},
+	}
+}
+
+// tabHeight はタブバー 1 行分を差し引いた、各タブに割り当てる高さを返す。
+func (a App) tabHeight() int {
+	h := a.height - 1
+	if h < 0 {
+		h = 0
+	}
+	return h
+}
+
+func (a App) anyModified() bool {
+	for _, t := range a.tabs {
+		if t.modified {
+			return true
+		}
+	}
+	return false
+}
+
+// openFile はパスを新規タブとして開き、アクティブタブにする。既に同じ
+// ファイルを開いているタブがあればそれに切り替えるだけにする (vim の
+// :e と同様、同一ファイルの重複タブは作らない)。ファイルが存在すれば
+// 読み込み、存在しなければ (:e newfile.md のように) 空の新規文書として
+// そのパスに紐付ける。読み込みに失敗した場合は、コマンドを実行した
+// 側のタブ (呼び出し時点の a.active) にエラーメッセージを出し、タブは
+// 増やさない。
+func (a *App) openFile(path string) {
+	if path == "" {
+		return
+	}
+	if absPath, err := filepath.Abs(path); err == nil {
+		for i, t := range a.tabs {
+			if t.filename == "" {
+				continue
+			}
+			if tabAbs, err := filepath.Abs(t.filename); err == nil && tabAbs == absPath {
+				a.active = i
+				return
+			}
+		}
+	}
+
+	newTab := newModel(path)
+	newTab.width = a.width
+	newTab.height = a.tabHeight()
+	if _, err := os.Stat(path); err == nil {
+		if err := newTab.load(); err != nil {
+			a.tabs[a.active].message = "Open failed: " + err.Error()
+			a.tabs[a.active].msgIsErr = true
+			return
+		}
+	}
+	newTab.buildFlat()
+	a.tabs = append(a.tabs, newTab)
+	a.active = len(a.tabs) - 1
+}
+
+func (a App) Init() tea.Cmd {
+	if len(a.tabs) == 0 {
+		return nil
+	}
+	return a.tabs[a.active].Init()
+}
+
+// afterTabUpdate は個々のタブの Update 結果を受けて、タブ横断の後処理
+// (新規タブオープン / タブを閉じる) を行う共通ヘルパー。
+func (a App) afterTabUpdate(updated tea.Model, cmd tea.Cmd) (tea.Model, tea.Cmd) {
+	newTab, ok := updated.(Model)
+	if !ok {
+		return a, cmd
+	}
+
+	if newTab.pendingOpenPath != "" {
+		path := newTab.pendingOpenPath
+		newTab.pendingOpenPath = ""
+		a.tabs[a.active] = newTab
+		a.openFile(path)
+		return a, nil
+	}
+
+	if newTab.wantClose {
+		newTab.wantClose = false
+		a.tabs = append(a.tabs[:a.active:a.active], a.tabs[a.active+1:]...)
+		if len(a.tabs) == 0 {
+			return a, tea.Quit
+		}
+		if a.active >= len(a.tabs) {
+			a.active = len(a.tabs) - 1
+		}
+		return a, nil
+	}
+
+	a.tabs[a.active] = newTab
+	return a, cmd
+}
+
+func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if len(a.tabs) == 0 {
+		return a, tea.Quit
+	}
+
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		a.width = msg.Width
+		a.height = msg.Height
+		inner := tea.WindowSizeMsg{Width: a.width, Height: a.tabHeight()}
+		for i := range a.tabs {
+			updated, _ := a.tabs[i].Update(inner)
+			a.tabs[i] = updated.(Model)
+		}
+		return a, nil
+
+	case tea.MouseMsg:
+		if msg.Y == 0 {
+			if !a.confirmQuitAll && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+				if cur := a.tabs[a.active]; !cur.modalActive() {
+					for _, h := range a.tabHits.hits {
+						if msg.X >= h.start && msg.X < h.end && h.idx < len(a.tabs) {
+							a.active = h.idx
+							break
+						}
+					}
+				}
+			}
+			return a, nil
+		}
+		msg.Y--
+		updated, cmd := a.tabs[a.active].Update(msg)
+		return a.afterTabUpdate(updated, cmd)
+
+	case tea.KeyMsg:
+		if a.confirmQuitAll {
+			switch msg.String() {
+			case "y", "Y":
+				return a, tea.Quit
+			case "n", "N", "esc", "ctrl+c":
+				a.confirmQuitAll = false
+			}
+			return a, nil
+		}
+
+		if cur := a.tabs[a.active]; !cur.modalActive() {
+			switch msg.String() {
+			case "ctrl+tab", "]":
+				if len(a.tabs) > 1 {
+					a.active = (a.active + 1) % len(a.tabs)
+				}
+				return a, nil
+			case "ctrl+shift+tab", "shift+tab", "[":
+				if len(a.tabs) > 1 {
+					a.active = (a.active - 1 + len(a.tabs)) % len(a.tabs)
+				}
+				return a, nil
+			case "Q":
+				if a.anyModified() {
+					a.confirmQuitAll = true
+					return a, nil
+				}
+				return a, tea.Quit
+			}
+		}
+		updated, cmd := a.tabs[a.active].Update(msg)
+		return a.afterTabUpdate(updated, cmd)
+
+	default:
+		updated, cmd := a.tabs[a.active].Update(msg)
+		return a.afterTabUpdate(updated, cmd)
+	}
+}
+
+// renderTabBar は画面最上部のタブ一覧を描画し、クリック判定表を更新する。
+func (a App) renderTabBar() string {
+	var b strings.Builder
+	hits := make([]tabHit, 0, len(a.tabs))
+	col := 0
+	for i, t := range a.tabs {
+		name := filepath.Base(t.filename)
+		if t.filename == "" {
+			name = "unsaved"
+		}
+		mark := ""
+		if t.modified {
+			mark = "*"
+		}
+		label := fmt.Sprintf(" %d:%s%s ", i+1, name, mark)
+		style := tabInactiveStyle
+		if i == a.active {
+			style = tabActiveStyle
+		}
+		rendered := style.Render(label)
+		w := lipgloss.Width(rendered)
+		hits = append(hits, tabHit{start: col, end: col + w, idx: i})
+		b.WriteString(rendered)
+		col += w
+	}
+	if a.tabHits != nil {
+		a.tabHits.hits = hits
+	}
+
+	bar := b.String()
+	if col < a.width {
+		bar += tabBarStyle.Render(strings.Repeat(" ", a.width-col))
+	} else if col > a.width {
+		bar = ansi.Truncate(bar, a.width, "")
+	}
+	return bar
+}
+
+// applyConfirmQuitAll は "Q" による全タブ終了確認モーダルを、合成済み画面
+// (タブバー + アクティブタブの View) 全体に重ねて描画する。
+func (a App) applyConfirmQuitAll(bg string) string {
+	n := 0
+	for _, t := range a.tabs {
+		if t.modified {
+			n++
+		}
+	}
+	modalW := a.width
+	if modalW < 24 {
+		modalW = 24
+	}
+	halfW := a.width / 2
+	if halfW < 28 {
+		halfW = 28
+	}
+	if halfW > modalW {
+		halfW = modalW
+	}
+	innerW := halfW - 4
+
+	titleLine := inputLabelStyle.Render("Unsaved changes")
+	bodyLine := inputTextStyle.Render(fmt.Sprintf("%d file(s) have unsaved changes. Discard and quit all?", n))
+	hintLine := dimStyle.Render("y: discard & quit all   n/Esc: cancel")
+	content := titleLine + "\n" + bodyLine + "\n" + hintLine
+
+	imeCursorRow.Store(0)
+	imeCursorCol.Store(0)
+	return overlayCenter(bg, confirmModalBorderStyle.Width(innerW).Render(content), a.width, a.height)
+}
+
+func (a App) View() string {
+	if len(a.tabs) == 0 {
+		return ""
+	}
+	bar := a.renderTabBar()
+	body := a.tabs[a.active].View()
+	// Model.View() は自身の m.height (= タブバー分を引いた高さ) を
+	// imeScreenHeight に記録するが、レンダラーの相対カーソル移動補正は
+	// 実際の全画面行数 (タブバー含む a.height) を基準に行う必要があるため、
+	// ここで実際の合計行数に補正する。ずれたままだとレンダラーの
+	// CursorUp1 による再描画が 1 行ずれ、切り替え前のフレームの内容が
+	// 一部の行に残ってしまう。
+	imeScreenHeight.Store(int32(a.height))
+	if imeCursorRow.Load() != 0 {
+		imeCursorRow.Add(1)
+	}
+	full := bar + "\n" + body
+	if a.confirmQuitAll {
+		full = a.applyConfirmQuitAll(full)
+	}
+	return full
+}
+
 // ---- Main ----
 
 func main() {
@@ -7255,7 +7625,9 @@ func main() {
 		}
 	}
 
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion(), tea.WithOutput(&imeCursorWriter{inner: os.Stdout}))
+	app := newApp(m)
+
+	p := tea.NewProgram(app, tea.WithAltScreen(), tea.WithMouseAllMotion(), tea.WithOutput(&imeCursorWriter{inner: os.Stdout}))
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
