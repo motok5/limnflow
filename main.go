@@ -399,7 +399,7 @@ type userConfig struct {
 //
 // 認識するキー:
 //
-//	mode = tree | radial    起動時の表示モード
+//	mode = tree | mmap    起動時の表示モード
 //	theme = dark | light    プリセットテーマ (Neovim 0.10+ 標準カラー準拠)
 //
 // 値はクォート ("..." / '...') で囲んでもよい。
@@ -443,8 +443,8 @@ func loadUserConfig() userConfig {
 			case "tree":
 				cfg.startMode = ViewModeTree
 				cfg.startModeSet = true
-			case "radial":
-				cfg.startMode = ViewModeRadial
+			case "mmap":
+				cfg.startMode = ViewModeMmap
 				cfg.startModeSet = true
 			}
 		case lk == "theme":
@@ -797,7 +797,7 @@ func renderMarkdownTable(t mdTable) []string {
 }
 
 // nodeDisplayLines は node.Text を改行で分割した上で markdown 装飾を適用した
-// 行スライスを返す。tree / radial で本文表示に使う。
+// 行スライスを返す。tree / mmap で本文表示に使う。
 //   - markdown テーブルブロックはボックス罫線描画に置き換え
 //   - コードフェンス (```) で挟まれた行は前景色のみ反転 (シンタックスハイライトなし)
 //   - 上記以外の行はリンクとインラインコード (“) を ANSI で装飾
@@ -1527,8 +1527,8 @@ const (
 type ViewMode int
 
 const (
-	ViewModeTree   ViewMode = iota // 通常のツリー表示
-	ViewModeRadial                 // 放射状表示（root を中央に左右へ展開）
+	ViewModeTree ViewMode = iota // 通常のツリー表示
+	ViewModeMmap                 // 放射状表示（root を中央に左右へ展開）
 )
 
 const maxHistorySize = 50
@@ -1553,11 +1553,11 @@ var limnflowSigRe = regexp.MustCompile(`<!--\s*limnflow([^>]*)-->`)
 // limnflowHeadersAttrRe はシグネチャ属性の `headers=N` 部分を抽出する。
 var limnflowHeadersAttrRe = regexp.MustCompile(`headers=(\d+)`)
 
-// radialPanStep は Radial 表示で 1 回のキー入力あたり水平パンするカラム数。
-const radialPanStep = 5
+// mmapPanStep は Mmap 表示で 1 回のキー入力あたり水平パンするカラム数。
+const mmapPanStep = 5
 
-// radialPanStepY は Radial 表示で 1 回のキー入力あたり垂直パンする行数。
-const radialPanStepY = 2
+// mmapPanStepY は Mmap 表示で 1 回のキー入力あたり垂直パンする行数。
+const mmapPanStepY = 2
 
 type historyEntry struct {
 	root     NodeData
@@ -1596,16 +1596,16 @@ type Model struct {
 	savedSnapshot      string          // markdown serialization of the last saved state
 	modified           bool
 	viewMode           ViewMode
-	radialPanX         int      // Radial 表示時の水平パン量。正でコンテンツを右にずらす（左側のはみ出し表示）、負で左にずらす（右側のはみ出し表示）
-	radialPanY         int      // Radial 表示時の垂直パン量。正で下にスクロール（画面下のはみ出し表示）、負で上にスクロール（画面上のはみ出し表示）
-	radialDragLeftDown bool     // Radial 表示時に左ボタンが押されている (Press〜Release 間)
-	radialDragActive   bool     // Radial 表示時にドラッグパン中 (閾値超過後)
-	radialDragStartX   int      // ドラッグ開始時のマウス X 座標
-	radialDragStartY   int      // ドラッグ開始時のマウス Y 座標
-	radialDragBasePanX int      // ドラッグ開始時の radialPanX
-	radialDragBasePanY int      // ドラッグ開始時の radialPanY
-	radialClickNode    *Node    // 左ボタン押下時のヒットノード。Release 時にドラッグ無しなら選択を確定する
-	radialClickIdx     int      // 左ボタン押下時のヒット index (flat 上)
+	mmapPanX           int      // Mmap 表示時の水平パン量。正でコンテンツを右にずらす（左側のはみ出し表示）、負で左にずらす（右側のはみ出し表示）
+	mmapPanY           int      // Mmap 表示時の垂直パン量。正で下にスクロール（画面下のはみ出し表示）、負で上にスクロール（画面上のはみ出し表示）
+	mmapDragLeftDown   bool     // Mmap 表示時に左ボタンが押されている (Press〜Release 間)
+	mmapDragActive     bool     // Mmap 表示時にドラッグパン中 (閾値超過後)
+	mmapDragStartX     int      // ドラッグ開始時のマウス X 座標
+	mmapDragStartY     int      // ドラッグ開始時のマウス Y 座標
+	mmapDragBasePanX   int      // ドラッグ開始時の mmapPanX
+	mmapDragBasePanY   int      // ドラッグ開始時の mmapPanY
+	mmapClickNode      *Node    // 左ボタン押下時のヒットノード。Release 時にドラッグ無しなら選択を確定する
+	mmapClickIdx       int      // 左ボタン押下時のヒット index (flat 上)
 	focusRoot          *Node    // 非 nil のとき、このノードを可視ルートとしたフォーカスモードで描画する
 	focusRootID        int      // フォーカス対象ノードの ID。undo/redo/load 後にポインタを再解決するため別途保持する
 	focusPrevView      ViewMode // フォーカス開始直前の viewMode。解除時に復元する。
@@ -1925,6 +1925,7 @@ func newModel(filename string) Model {
 		inputAnchor:  -1,
 		hits:         &hitMap{},
 		headerLevels: defaultHeaderLevels,
+		viewMode:     ViewModeMmap,
 	}
 	m.buildFlat()
 	m.savedSnapshot = m.serializeTree()
@@ -2638,7 +2639,7 @@ func toggleTodoChecked(n *Node) {
 }
 
 // isCheckedNode は node の 1 行目が markdown のチェック済みチェックボックス
-// (`[x]` / `[X]`) で始まるかどうかを返す。tree / radial の描画で取り消し線を
+// (`[x]` / `[X]`) で始まるかどうかを返す。tree / mmap の描画で取り消し線を
 // 適用するか判定するのに使う。
 func isCheckedNode(n *Node) bool {
 	if n == nil {
@@ -3146,62 +3147,62 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// Radial 表示の左ボタンはドラッグでパン操作する。Press で候補を保留し、
+	// Mmap 表示の左ボタンはドラッグでパン操作する。Press で候補を保留し、
 	// 閾値を超えた Motion でドラッグ開始、Release でドラッグ中なら何もせず終了、
 	// そうでなければクリックとしてノード選択する。
-	if m.viewMode == ViewModeRadial && msg.Button == tea.MouseButtonLeft {
+	if m.viewMode == ViewModeMmap && msg.Button == tea.MouseButtonLeft {
 		switch msg.Action {
 		case tea.MouseActionPress:
-			m.radialDragLeftDown = true
-			m.radialDragActive = false
-			m.radialDragStartX = msg.X
-			m.radialDragStartY = msg.Y
-			m.radialDragBasePanX = m.radialPanX
-			m.radialDragBasePanY = m.radialPanY
-			m.radialClickNode = nil
+			m.mmapDragLeftDown = true
+			m.mmapDragActive = false
+			m.mmapDragStartX = msg.X
+			m.mmapDragStartY = msg.Y
+			m.mmapDragBasePanX = m.mmapPanX
+			m.mmapDragBasePanY = m.mmapPanY
+			m.mmapClickNode = nil
 			if node := m.lookupHit(msg.X, msg.Y); node != nil {
 				for i, n := range m.flat {
 					if n == node {
-						m.radialClickNode = n
-						m.radialClickIdx = i
+						m.mmapClickNode = n
+						m.mmapClickIdx = i
 						break
 					}
 				}
 			}
 			return m, nil
 		case tea.MouseActionMotion:
-			if !m.radialDragLeftDown {
+			if !m.mmapDragLeftDown {
 				return m, nil
 			}
-			dx := msg.X - m.radialDragStartX
-			dy := msg.Y - m.radialDragStartY
-			if !m.radialDragActive {
+			dx := msg.X - m.mmapDragStartX
+			dy := msg.Y - m.mmapDragStartY
+			if !m.mmapDragActive {
 				// 1 セル以上の動きでドラッグ開始 (X は横幅が狭いセル前提で 2 とする)。
 				if dx >= 2 || dx <= -2 || dy >= 1 || dy <= -1 {
-					m.radialDragActive = true
-					m.radialClickNode = nil // クリック確定をキャンセル
+					m.mmapDragActive = true
+					m.mmapClickNode = nil // クリック確定をキャンセル
 				}
 			}
-			if m.radialDragActive {
-				m.radialPanX = m.radialDragBasePanX + dx
-				m.radialPanY = m.radialDragBasePanY - dy
+			if m.mmapDragActive {
+				m.mmapPanX = m.mmapDragBasePanX + dx
+				m.mmapPanY = m.mmapDragBasePanY - dy
 			}
 			return m, nil
 		case tea.MouseActionRelease:
-			wasDrag := m.radialDragActive
-			m.radialDragLeftDown = false
-			m.radialDragActive = false
-			if !wasDrag && m.radialClickNode != nil {
-				m.cursorIdx = m.radialClickIdx
-				m.cursor = m.radialClickNode
+			wasDrag := m.mmapDragActive
+			m.mmapDragLeftDown = false
+			m.mmapDragActive = false
+			if !wasDrag && m.mmapClickNode != nil {
+				m.cursorIdx = m.mmapClickIdx
+				m.cursor = m.mmapClickNode
 				m.selectAnchor = -1
 				m.message = ""
 				// 手動パンをリセットして autoPan に任せ、選択ノードが中央寄せされた
 				// 位置で再描画されるようにする。
-				m.radialPanX = 0
-				m.radialPanY = 0
+				m.mmapPanX = 0
+				m.mmapPanY = 0
 			}
-			m.radialClickNode = nil
+			m.mmapClickNode = nil
 			return m, nil
 		}
 		return m, nil
@@ -3212,8 +3213,8 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if msg.Action != tea.MouseActionPress {
 			return m, nil
 		}
-		if m.viewMode == ViewModeRadial {
-			m.cursorIdx = m.radialMoveIdx(-1)
+		if m.viewMode == ViewModeMmap {
+			m.cursorIdx = m.mmapMoveIdx(-1)
 		} else if m.cursorIdx > 0 {
 			m.cursorIdx--
 		}
@@ -3227,8 +3228,8 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if msg.Action != tea.MouseActionPress {
 			return m, nil
 		}
-		if m.viewMode == ViewModeRadial {
-			m.cursorIdx = m.radialMoveIdx(1)
+		if m.viewMode == ViewModeMmap {
+			m.cursorIdx = m.mmapMoveIdx(1)
 		} else if m.cursorIdx < len(m.flat)-1 {
 			m.cursorIdx++
 		}
@@ -3431,13 +3432,13 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.enterEasyMotion()
 		return m, nil
 	case "z":
-		// カーソル位置を画面中央へ揃える。radial は手動パンをゼロに戻して
+		// カーソル位置を画面中央へ揃える。mmap は手動パンをゼロに戻して
 		// 自動センタリングロジックに委ねる (1 回押し動作)。
 		// tree は センタリングモードをトグルする — 一度押すと以後のカーソル
 		// 移動でも常に画面中央に追従し、再度押すと通常のスクロールに戻る。
-		if m.viewMode == ViewModeRadial {
-			m.radialPanX = 0
-			m.radialPanY = 0
+		if m.viewMode == ViewModeMmap {
+			m.mmapPanX = 0
+			m.mmapPanY = 0
 		} else {
 			m.treeCenterCursor = !m.treeCenterCursor
 			if m.treeCenterCursor {
@@ -3456,8 +3457,8 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.selectAnchor == -1 {
 			m.selectAnchor = m.cursorIdx
 		}
-		if m.viewMode == ViewModeRadial {
-			m.cursorIdx = m.radialMoveIdx(-1)
+		if m.viewMode == ViewModeMmap {
+			m.cursorIdx = m.mmapMoveIdx(-1)
 		} else if m.cursorIdx > 0 {
 			m.cursorIdx--
 		}
@@ -3467,8 +3468,8 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.selectAnchor == -1 {
 			m.selectAnchor = m.cursorIdx
 		}
-		if m.viewMode == ViewModeRadial {
-			m.cursorIdx = m.radialMoveIdx(1)
+		if m.viewMode == ViewModeMmap {
+			m.cursorIdx = m.mmapMoveIdx(1)
 		} else if m.cursorIdx < len(m.flat)-1 {
 			m.cursorIdx++
 		}
@@ -3481,16 +3482,16 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.moveNodeDown()
 		return m, nil
 	case "ctrl+h", "ctrl+left":
-		// Radial の左パネル側ではカーソル基準の左右が反転しているため、
+		// Mmap の左パネル側ではカーソル基準の左右が反転しているため、
 		// h/l と同様に ^h/^l の作用も入れ替える（^h → 子階層、^l → 親階層）。
-		if m.viewMode == ViewModeRadial && m.radialPanelSide() == "left" {
+		if m.viewMode == ViewModeMmap && m.mmapPanelSide() == "left" {
 			m.moveNodeIn()
 		} else {
 			m.moveNodeOut()
 		}
 		return m, nil
 	case "ctrl+l", "ctrl+right":
-		if m.viewMode == ViewModeRadial && m.radialPanelSide() == "left" {
+		if m.viewMode == ViewModeMmap && m.mmapPanelSide() == "left" {
 			m.moveNodeOut()
 		} else {
 			m.moveNodeIn()
@@ -3560,8 +3561,8 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.focusRoot = nil
 			m.focusRootID = 0
 			m.viewMode = m.focusPrevView
-			m.radialPanX = 0
-			m.radialPanY = 0
+			m.mmapPanX = 0
+			m.mmapPanY = 0
 			m.selectAnchor = -1
 			m.buildFlat()
 			m.message = ""
@@ -3582,8 +3583,8 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case "up", "k":
-		if m.viewMode == ViewModeRadial {
-			m.cursorIdx = m.radialMoveIdx(-1)
+		if m.viewMode == ViewModeMmap {
+			m.cursorIdx = m.mmapMoveIdx(-1)
 			m.cursor = m.flat[m.cursorIdx]
 		} else if m.cursorIdx > 0 {
 			m.cursorIdx--
@@ -3591,16 +3592,16 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "down", "j":
-		if m.viewMode == ViewModeRadial {
-			m.cursorIdx = m.radialMoveIdx(1)
+		if m.viewMode == ViewModeMmap {
+			m.cursorIdx = m.mmapMoveIdx(1)
 			m.cursor = m.flat[m.cursorIdx]
 		} else if m.cursorIdx < len(m.flat)-1 {
 			m.cursorIdx++
 			m.cursor = m.flat[m.cursorIdx]
 		}
 
-	// 同一階層 (同じ親を持つ兄弟) ノードへカーソル移動。tree / radial 共通。
-	// radial では左右パネルをまたがず、同じパネル側の兄弟のみを辿る。
+	// 同一階層 (同じ親を持つ兄弟) ノードへカーソル移動。tree / mmap 共通。
+	// mmap では左右パネルをまたがず、同じパネル側の兄弟のみを辿る。
 	case "ctrl+p":
 		m.cursorIdx = m.siblingMoveIdx(-1)
 		m.cursor = m.flat[m.cursorIdx]
@@ -3834,21 +3835,21 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "R":
-		// 放射状表示とツリー表示をトグル。フォーカスモード中は radial 化を禁止する。
+		// 放射状表示とツリー表示をトグル。フォーカスモード中は mmap 化を禁止する。
 		if m.focusRoot != nil {
-			m.message = "Radial view is disabled in focus mode"
+			m.message = "Mmap view is disabled in focus mode"
 			m.msgIsErr = true
 			break
 		}
 		if m.viewMode == ViewModeTree {
-			m.viewMode = ViewModeRadial
+			m.viewMode = ViewModeMmap
 		} else {
 			m.viewMode = ViewModeTree
 		}
 
 	case "F":
 		// フォーカスモードのトグル。
-		// 通常時: カーソルノードを可視ルートとした focus 表示に入る (radial 中なら tree に戻す)。
+		// 通常時: カーソルノードを可視ルートとした focus 表示に入る (mmap 中なら tree に戻す)。
 		// フォーカス中: 解除し、カーソルはそのまま。「フォーカス中にさらにフォーカスはできない」
 		// 仕様のため、焦点を別ノードへ付け替える挙動はしない。
 		if m.focusRoot == nil {
@@ -3862,8 +3863,8 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.focusRoot.Expanded = true
 			m.focusPrevView = m.viewMode
 			m.viewMode = ViewModeTree
-			m.radialPanX = 0
-			m.radialPanY = 0
+			m.mmapPanX = 0
+			m.mmapPanY = 0
 			m.selectAnchor = -1
 			m.buildFlat()
 			m.message = ""
@@ -3871,18 +3872,18 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.focusRoot = nil
 			m.focusRootID = 0
 			m.viewMode = m.focusPrevView
-			m.radialPanX = 0
-			m.radialPanY = 0
+			m.mmapPanX = 0
+			m.mmapPanY = 0
 			m.selectAnchor = -1
 			m.buildFlat()
 			m.message = ""
 		}
 
 	case "left", "h":
-		if m.viewMode != ViewModeRadial {
+		if m.viewMode != ViewModeMmap {
 			break
 		}
-		switch m.radialPanelSide() {
+		switch m.mmapPanelSide() {
 		case "":
 			if len(m.root.Children) >= 2 {
 				m.navigateTo(m.root.Children[1])
@@ -3898,10 +3899,10 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "right", "l":
-		if m.viewMode != ViewModeRadial {
+		if m.viewMode != ViewModeMmap {
 			break
 		}
-		switch m.radialPanelSide() {
+		switch m.mmapPanelSide() {
 		case "":
 			if len(m.root.Children) >= 1 {
 				m.navigateTo(m.root.Children[0])
@@ -3917,31 +3918,31 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "alt+left":
-		if m.viewMode == ViewModeRadial {
-			m.radialPanX += radialPanStep
+		if m.viewMode == ViewModeMmap {
+			m.mmapPanX += mmapPanStep
 		}
 
 	case "alt+right":
-		if m.viewMode == ViewModeRadial {
-			m.radialPanX -= radialPanStep
+		if m.viewMode == ViewModeMmap {
+			m.mmapPanX -= mmapPanStep
 		}
 
 	case "alt+up":
-		if m.viewMode == ViewModeRadial {
-			m.radialPanY -= radialPanStepY
+		if m.viewMode == ViewModeMmap {
+			m.mmapPanY -= mmapPanStepY
 		}
 
 	case "alt+down":
-		if m.viewMode == ViewModeRadial {
-			m.radialPanY += radialPanStepY
+		if m.viewMode == ViewModeMmap {
+			m.mmapPanY += mmapPanStepY
 		}
 	}
 	return m, nil
 }
 
-// radialPanelSideOf は放射状表示における任意ノードのパネル側を返す。
+// mmapPanelSideOf は放射状表示における任意ノードのパネル側を返す。
 // "root" / "right" / "left" のいずれか。root 以下でない孤立ノードに対しては "" を返す。
-func (m *Model) radialPanelSideOf(n *Node) string {
+func (m *Model) mmapPanelSideOf(n *Node) string {
 	if n == m.root {
 		return "root"
 	}
@@ -3963,22 +3964,22 @@ func (m *Model) radialPanelSideOf(n *Node) string {
 	return ""
 }
 
-// radialPanelSide は放射状表示でのカーソル位置のパネル側を返す。
+// mmapPanelSide は放射状表示でのカーソル位置のパネル側を返す。
 // "right": 右パネル / "left": 左パネル / "": カーソルが root
-func (m *Model) radialPanelSide() string {
-	s := m.radialPanelSideOf(m.cursor)
+func (m *Model) mmapPanelSide() string {
+	s := m.mmapPanelSideOf(m.cursor)
 	if s == "root" {
 		return ""
 	}
 	return s
 }
 
-// radialMoveIdx は放射状表示で j/k 方向にカーソルを動かす際の次の flat index を返す。
+// mmapMoveIdx は放射状表示で j/k 方向にカーソルを動かす際の次の flat index を返す。
 // カーソルが左/右パネル内にある場合は同じパネルのノードだけを辿る。root にいる場合は
 // 通常の flat 順に従う（最初に踏み出す方向のパネルに入る）。
 // dir は +1（下）または -1（上）。移動できなければ現在の cursorIdx を返す。
-func (m *Model) radialMoveIdx(dir int) int {
-	side := m.radialPanelSideOf(m.cursor)
+func (m *Model) mmapMoveIdx(dir int) int {
+	side := m.mmapPanelSideOf(m.cursor)
 	if side == "" || side == "root" {
 		i := m.cursorIdx + dir
 		if i < 0 || i >= len(m.flat) {
@@ -3987,7 +3988,7 @@ func (m *Model) radialMoveIdx(dir int) int {
 		return i
 	}
 	for i := m.cursorIdx + dir; i >= 0 && i < len(m.flat); i += dir {
-		if m.radialPanelSideOf(m.flat[i]) == side {
+		if m.mmapPanelSideOf(m.flat[i]) == side {
 			return i
 		}
 	}
@@ -3995,8 +3996,8 @@ func (m *Model) radialMoveIdx(dir int) int {
 }
 
 // siblingMoveIdx はカーソルと同じ親を持つノードのうち、flat 上で dir 方向に
-// ある最も近いノードの index を返す。tree / radial 共通の「同一階層移動」用。
-// radial モードでは加えて、左右パネルをまたがないよう同一パネル側の兄弟のみを
+// ある最も近いノードの index を返す。tree / mmap 共通の「同一階層移動」用。
+// mmap モードでは加えて、左右パネルをまたがないよう同一パネル側の兄弟のみを
 // 対象にする (root の子は親が共通でも左右に振り分けられるため)。
 // dir は +1（下）または -1（上）。カーソルが root か親を持たない、あるいは
 // 該当する兄弟が flat 内に無い場合は現在の cursorIdx を返す。
@@ -4006,17 +4007,17 @@ func (m *Model) siblingMoveIdx(dir int) int {
 		return m.cursorIdx
 	}
 	parent := cur.Parent
-	radial := m.viewMode == ViewModeRadial
+	mmap := m.viewMode == ViewModeMmap
 	var side string
-	if radial {
-		side = m.radialPanelSideOf(cur)
+	if mmap {
+		side = m.mmapPanelSideOf(cur)
 	}
 	for i := m.cursorIdx + dir; i >= 0 && i < len(m.flat); i += dir {
 		n := m.flat[i]
 		if n.Parent != parent {
 			continue
 		}
-		if radial && m.radialPanelSideOf(n) != side {
+		if mmap && m.mmapPanelSideOf(n) != side {
 			continue
 		}
 		return i
@@ -5849,20 +5850,20 @@ func (m Model) View() string {
 	// レンダラーの相対カーソル移動補正用に画面高さを記録する。
 	imeScreenHeight.Store(int32(m.height))
 
-	// マウス判定領域はフレーム単位で再構築する。renderRadial / ツリービュー
+	// マウス判定領域はフレーム単位で再構築する。renderMmap / ツリービュー
 	// それぞれの描画ループで append される。
 	if m.hits != nil {
 		m.hits.targets = m.hits.targets[:0]
 	}
 
-	if m.viewMode == ViewModeRadial {
-		return m.applyModal(m.applyTodoPanel(m.renderRadial()))
+	if m.viewMode == ViewModeMmap {
+		return m.applyModal(m.applyTodoPanel(m.renderMmap()))
 	}
 
 	var sb strings.Builder
 
 	// ── Help bar (rendered first to measure actual line count) ──
-	helpText := "j/k:move  f:jump  Shift+↑↓/J/K:select  ^j/^k:reorder  ^h/^l:out/in  y:copy  Y:md-copy  p:paste(child)  P:paste(sibling)  o/Tab:child  a/Enter:sibling  i:edit  d:delete  u:undo  ^r:redo  Space:toggle/preview  alt+o:open link  /:search  n/N:next/prev  s:save  L:load  R:radial  F:focus  q:quit"
+	helpText := "j/k:move  f:jump  Shift+↑↓/J/K:select  ^j/^k:reorder  ^h/^l:out/in  y:copy  Y:md-copy  p:paste(child)  P:paste(sibling)  o/Tab:child  a/Enter:sibling  i:edit  d:delete  u:undo  ^r:redo  Space:toggle/preview  alt+o:open link  /:search  n/N:next/prev  s:save  L:load  R:mmap  F:focus  q:quit"
 	helpRendered := helpStyle.Width(m.width).Render(helpText)
 	helpLines := strings.Count(helpRendered, "\n") + 1
 
@@ -6337,10 +6338,10 @@ func renderInput(input string, pos, anchor int, style lipgloss.Style) string {
 	return sb.String()
 }
 
-// ---- Radial view ----
+// ---- Mmap view ----
 
-// radialGhost は挿入モード中にツリーへ仮挿入するプレースホルダ情報。
-type radialGhost struct {
+// mmapGhost は挿入モード中にツリーへ仮挿入するプレースホルダ情報。
+type mmapGhost struct {
 	parent *Node // ghost が所属する親ノード
 	idx    int   // parent.Children 内での挿入位置
 	text   string
@@ -6376,9 +6377,9 @@ func mirrorPrefix(p string) string {
 	return string(out)
 }
 
-// radialNodePos はサブツリー内でのカーソル位置を表す。
+// mmapNodePos はサブツリー内でのカーソル位置を表す。
 // lineIdx が -1 のままならカーソルはサブツリー外。
-type radialNodePos struct {
+type mmapNodePos struct {
 	lineIdx int // buildSubtreeLines が返す行スライス内の行番号
 	col     int // その行内でノードテキストが始まる表示列オフセット
 	width   int // ノードテキストの表示幅
@@ -6392,7 +6393,7 @@ type radialNodePos struct {
 // cursorPos が非 nil かつサブツリー内でカーソルが見つかった場合、位置情報を書き込む。
 // selectionSet に含まれるノードはカーソル以外でも選択スタイルで描画される。
 // lineNodes は lines と同長で各行を所有するノードを返す (空白行・ghost 行は nil)。
-func (m Model) buildSubtreeLines(n *Node, mirror bool, ghost *radialGhost, cursorPos *radialNodePos, selectionSet map[*Node]bool) ([]string, []*Node) {
+func (m Model) buildSubtreeLines(n *Node, mirror bool, ghost *mmapGhost, cursorPos *mmapNodePos, selectionSet map[*Node]bool) ([]string, []*Node) {
 	var lines []string
 	var lineNodes []*Node
 
@@ -6770,10 +6771,10 @@ func truncateLeftANSI(s string, n int) string {
 	return out.String()
 }
 
-// placeRadialSegment は seg を displayStart 位置に配置し、[0, screenW) にクリップする。
+// placeMmapSegment は seg を displayStart 位置に配置し、[0, screenW) にクリップする。
 // colOut は現時点までに書き込み済みの列数。必要に応じて空白パディングを挿入する。
 // 返り値は新しい colOut（書き込み後の列位置）。
-func placeRadialSegment(sb *strings.Builder, colOut int, seg string, displayStart, naturalW, screenW int) int {
+func placeMmapSegment(sb *strings.Builder, colOut int, seg string, displayStart, naturalW, screenW int) int {
 	if naturalW <= 0 {
 		return colOut
 	}
@@ -6815,9 +6816,9 @@ func placeRadialSegment(sb *strings.Builder, colOut int, seg string, displayStar
 	return visEnd
 }
 
-// renderRadial は放射状表示モードの画面文字列を返す。
+// renderMmap は放射状表示モードの画面文字列を返す。
 // root を中央に配置し、奇数番目の子を右、偶数番目の子を左に展開する。
-func (m Model) renderRadial() string {
+func (m Model) renderMmap() string {
 	var sb strings.Builder
 
 	// ── ヘルプバー ──
@@ -6830,15 +6831,15 @@ func (m Model) renderRadial() string {
 	if m.modified {
 		modifiedMark = "*"
 	}
-	radialFilename := m.filename
-	if radialFilename == "" {
-		radialFilename = "(unsaved)"
+	mmapFilename := m.filename
+	if mmapFilename == "" {
+		mmapFilename = "(unsaved)"
 	}
-	radialModeLabel := " [Radial]"
+	mmapModeLabel := " [Mmap]"
 	if m.mode == ModeSaveAs {
-		radialModeLabel = " [Save As]"
+		mmapModeLabel = " [Save As]"
 	}
-	titleText := fmt.Sprintf(" LimnFlow – %s%s [H%d]%s", modifiedMark, radialFilename, m.headerLevels, radialModeLabel)
+	titleText := fmt.Sprintf(" LimnFlow – %s%s [H%d]%s", modifiedMark, mmapFilename, m.headerLevels, mmapModeLabel)
 	sb.WriteString(titleStyle.Width(m.width).MaxWidth(m.width).Render(titleText) + "\n")
 
 	// ── コンテンツ領域の高さ ──
@@ -6848,9 +6849,9 @@ func (m Model) renderRadial() string {
 	}
 
 	// 挿入モード中の ghost（仮挿入プレビュー）位置を算出
-	var ghost *radialGhost
+	var ghost *mmapGhost
 	if m.mode == ModeInsertChild {
-		ghost = &radialGhost{
+		ghost = &mmapGhost{
 			parent: m.cursor,
 			idx:    len(m.cursor.Children),
 			text:   m.input,
@@ -6864,7 +6865,7 @@ func (m Model) renderRadial() string {
 				break
 			}
 		}
-		ghost = &radialGhost{parent: parent, idx: idx, text: m.input}
+		ghost = &mmapGhost{parent: parent, idx: idx, text: m.input}
 	}
 
 	// root の子を右（奇数番目 = index 0,2,4…）と左（偶数番目 = index 1,3,5…）に振り分け
@@ -6903,7 +6904,7 @@ func (m Model) renderRadial() string {
 		var lines []string
 		var owners []*Node
 		for i, child := range children {
-			pos := radialNodePos{lineIdx: -1}
+			pos := mmapNodePos{lineIdx: -1}
 			subLines, subOwners := m.buildSubtreeLines(child, mirror, ghost, &pos, selectionSet)
 			if pos.lineIdx >= 0 && cursorSide == "" {
 				cursorSide = sideName
@@ -6954,7 +6955,7 @@ func (m Model) renderRadial() string {
 		}
 	}
 
-	// root ノードの表示 (Radial の中央ブロックは 1 行前提のため、改行ありテキストは
+	// root ノードの表示 (Mmap の中央ブロックは 1 行前提のため、改行ありテキストは
 	// 1 行目 + 省略記号に丸める。ツリー表示では全行が見られる。)
 	rootFirstLine := m.root.Text
 	if idx := strings.Index(rootFirstLine, "\n"); idx >= 0 {
@@ -7066,12 +7067,12 @@ func (m Model) renderRadial() string {
 	}
 
 	// カーソルを画面中央に配置する自動パン量。
-	// 手動パン（radialPanX / radialPanY）はこの上に加算される。
+	// 手動パン（mmapPanX / mmapPanY）はこの上に加算される。
 	autoPanX := m.width/2 - cursorDisplayW/2 - cursorNaturalCol
-	panX := autoPanX + m.radialPanX
+	panX := autoPanX + m.mmapPanX
 
 	baseScrollOffset := cursorContentRow - contentH/2
-	scrollOffset := baseScrollOffset + m.radialPanY
+	scrollOffset := baseScrollOffset + m.mmapPanY
 
 	// クリップ後の表示範囲 [start,end) を画面範囲 [0,m.width) に丸めるヘルパ。
 	clipRange := func(displayStart, naturalW int) (int, int, bool) {
@@ -7152,9 +7153,9 @@ func (m Model) renderRadial() string {
 		// panX を加算して表示カラムに変換し、[0, m.width) にクリップする。
 		var ls strings.Builder
 		col := 0
-		col = placeRadialSegment(&ls, col, leftText, rootCol-1-lw+panX, lw, m.width)
-		col = placeRadialSegment(&ls, col, centerText, rootCol+panX, centerW, m.width)
-		col = placeRadialSegment(&ls, col, rightText, rootCol+rootW+1+panX, rw, m.width)
+		col = placeMmapSegment(&ls, col, leftText, rootCol-1-lw+panX, lw, m.width)
+		col = placeMmapSegment(&ls, col, centerText, rootCol+panX, centerW, m.width)
+		col = placeMmapSegment(&ls, col, rightText, rootCol+rootW+1+panX, rw, m.width)
 
 		if col < m.width {
 			ls.WriteString(strings.Repeat(" ", m.width-col))
