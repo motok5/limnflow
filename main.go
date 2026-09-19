@@ -1843,7 +1843,7 @@ func applyTheme(t theme) {
 		Bold(true)
 
 	selectionStyle = lipgloss.NewStyle().
-		Background(colorSurface0).
+		Background(colorSurface1).
 		Foreground(colorText)
 
 	rootNodeStyle = lipgloss.NewStyle().
