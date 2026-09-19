@@ -1614,30 +1614,30 @@ type Model struct {
 	confirmNoSignature bool     // true のとき LimnFlow シグネチャ無しファイルを開いたときの警告モーダルを表示する
 	searching          bool     // "/" インクリメンタルサーチ中
 	searchQuery        string
-	searchStartNode    *Node      // 検索開始時点のカーソルノード。Esc 時の復元先。
-	tempExpanded       []*Node    // 検索中のヒットにより一時的に展開したノード (Esc で元に戻す)。
-	lastSearchQuery    string     // 最後に Enter で確定された検索語。n/N で再利用する。
-	splash             bool       // 起動時スプラッシュを表示中
-	splashFrame        int        // スプラッシュアニメーションのフレーム
-	emojiPicker        bool       // 編集モーダル中の絵文字ピッカーを表示中
-	emojiPickerIdx     int        // 絵文字ピッカーの選択インデックス (emojiList 内)
-	linkPicker         bool       // alt+o で開くリンク選択モーダルを表示中
-	linkPickerIdx      int        // リンク選択モーダルの選択インデックス
-	linkPickerLinks    []linkItem // 現在のノードから抽出したリンク一覧
-	hits               *hitMap    // マウスクリック判定用の行→ノード対応表 (View が更新し Update が参照する)
-	hoverNode          *Node      // マウスホバー中のノード (描画で下線スタイルに使う)
-	todoMode           int        // TODO パネルの表示状態 (0:非表示 / 1:未完了のみ / 2:全件)。表示中は常にフォーカスを持つ。
-	todoCursor         int        // TODO 一覧のカーソル位置 (描画前にクランプされる)
-	todoScroll         int        // TODO 一覧のスクロールオフセット (先頭表示行)
-	todoSticky         map[*Node]bool // 未完了フィルタ中に Space でチェックしたノード。パネルを閉じる/フィルタ切替でリセット。誤チェック取り消し用に当該セッション中だけリストへ残す。
-	headerLevels       int        // ファイルごとの見出し階層数 (1〜6)。depth < headerLevels が `#` 系、それ以降は bullet。
-	headerLevelPicker  bool       // alt+h / Shift+Y で開くヘッダレベル選択モーダルを表示中
-	mdCopyPicker       bool       // true のとき headerLevelPicker は Shift+Y の md コピー用 (0〜6 選択可)
-	easyMotion         bool       // EasyMotion: f キーで各ノード先頭にラベルを表示し 1〜2 キーで移動
-	easyPending        string     // EasyMotion: 1 文字目に押された文字 (ラベル長 2 のとき)
-	easyLabelLen       int        // EasyMotion: 各ラベルの長さ (1 または 2)
+	searchStartNode    *Node            // 検索開始時点のカーソルノード。Esc 時の復元先。
+	tempExpanded       []*Node          // 検索中のヒットにより一時的に展開したノード (Esc で元に戻す)。
+	lastSearchQuery    string           // 最後に Enter で確定された検索語。n/N で再利用する。
+	splash             bool             // 起動時スプラッシュを表示中
+	splashFrame        int              // スプラッシュアニメーションのフレーム
+	emojiPicker        bool             // 編集モーダル中の絵文字ピッカーを表示中
+	emojiPickerIdx     int              // 絵文字ピッカーの選択インデックス (emojiList 内)
+	linkPicker         bool             // alt+o で開くリンク選択モーダルを表示中
+	linkPickerIdx      int              // リンク選択モーダルの選択インデックス
+	linkPickerLinks    []linkItem       // 現在のノードから抽出したリンク一覧
+	hits               *hitMap          // マウスクリック判定用の行→ノード対応表 (View が更新し Update が参照する)
+	hoverNode          *Node            // マウスホバー中のノード (描画で下線スタイルに使う)
+	todoMode           int              // TODO パネルの表示状態 (0:非表示 / 1:未完了のみ / 2:全件)。表示中は常にフォーカスを持つ。
+	todoCursor         int              // TODO 一覧のカーソル位置 (描画前にクランプされる)
+	todoScroll         int              // TODO 一覧のスクロールオフセット (先頭表示行)
+	todoSticky         map[*Node]bool   // 未完了フィルタ中に Space でチェックしたノード。パネルを閉じる/フィルタ切替でリセット。誤チェック取り消し用に当該セッション中だけリストへ残す。
+	headerLevels       int              // ファイルごとの見出し階層数 (1〜6)。depth < headerLevels が `#` 系、それ以降は bullet。
+	headerLevelPicker  bool             // alt+h / Shift+Y で開くヘッダレベル選択モーダルを表示中
+	mdCopyPicker       bool             // true のとき headerLevelPicker は Shift+Y の md コピー用 (0〜6 選択可)
+	easyMotion         bool             // EasyMotion: f キーで各ノード先頭にラベルを表示し 1〜2 キーで移動
+	easyPending        string           // EasyMotion: 1 文字目に押された文字 (ラベル長 2 のとき)
+	easyLabelLen       int              // EasyMotion: 各ラベルの長さ (1 または 2)
 	easyLabels         map[string]*Node // EasyMotion: ラベル文字列 → 対象ノード
-	treeCenterCursor   bool       // tree モードでカーソルを画面中央に追従させるモード (z でトグル)
+	treeCenterCursor   bool             // tree モードでカーソルを画面中央に追従させるモード (z でトグル)
 }
 
 const (
@@ -2137,7 +2137,10 @@ func (m *Model) copySelection() []NodeData {
 // parseClipboardNodes reconstructs Node trees from indented plain text
 // (the inverse of nodesToText). Each indentation step (leading spaces or tabs)
 // introduces a child level. "- " / "* " bullet markers are stripped; blank
-// lines are ignored. The returned top-level nodes have Parent == nil; their
+// lines are ignored. 行末に半角スペース 2 個 (markdown のハードブレーク) が
+// 付いた行の次行は、インデントが同じか深ければ同一ノードの継続行として連結し、
+// 改行を含むノードをコピー & ペーストしても階層が崩れないようにする。
+// The returned top-level nodes have Parent == nil; their
 // descendants have Parent set to their in-tree parent. IDs are allocated from
 // m.nextID and every node is created with Expanded = true.
 func (m *Model) parseClipboardNodes(text string) []*Node {
@@ -2152,17 +2155,40 @@ func (m *Model) parseClipboardNodes(text string) []*Node {
 	}
 	var stack []frame
 	var top []*Node
+	// 直前に確定したノードとその行のインデント幅。継続行はこのノードへ連結する。
+	var lastNode *Node
+	lastIndent := 0
+	// 直前の行がハードブレーク (行末に半角スペース 2 個) で終わっていたか。
+	contPending := false
 
-	for _, line := range strings.Split(text, "\n") {
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimRight(raw, "\r")
 		trimmed := strings.TrimLeft(line, " \t")
-		if trimmed == "" {
+		indent := len(line) - len(trimmed)
+		isBlank := trimmed == ""
+		// 継続行の判定は「直前行がハードブレーク」かつ「インデントが直前ノード以上」。
+		// 空行かどうかより先に判定する — ノード内部の空行もハードブレーク後は
+		// インデント幅の空白だけの行として書き出されるため、ここで先に拾わないと
+		// 単なる区切りの空行と区別できず消えてしまう。
+		// 判定後に、この行が次行の継続元になるかを更新する。
+		isCont := contPending && lastNode != nil && indent >= lastIndent
+		contPending = strings.HasSuffix(line, "  ")
+		if isCont {
+			lastNode.Text += "\n" + strings.TrimRight(trimmed, " \t")
 			continue
 		}
-		indent := len(line) - len(trimmed)
+		if isBlank {
+			// ノード区切りの空行 (継続対象外)。
+			continue
+		}
+
 		if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") {
 			trimmed = strings.TrimSpace(trimmed[2:])
+		} else {
+			trimmed = strings.TrimRight(trimmed, " \t")
 		}
 		if trimmed == "" {
+			contPending = false
 			continue
 		}
 
@@ -2180,6 +2206,8 @@ func (m *Model) parseClipboardNodes(text string) []*Node {
 			parent.Children = append(parent.Children, n)
 		}
 		stack = append(stack, frame{node: n, indent: indent})
+		lastNode = n
+		lastIndent = indent
 	}
 	return top
 }
@@ -2244,11 +2272,22 @@ func nodesToMarkdown(nodes []NodeData, headerLevels int) string {
 
 // nodesToText converts a slice of NodeData subtrees to an indented plain-text
 // representation suitable for pasting into other applications.
+// 改行を含むノードは継続行をノードと同じインデントに揃え、行末に半角スペース
+// 2 個 (markdown のハードブレーク) を付けて出力する。これにより貼り付け時に
+// 1 ノードとして復元でき、ツリー構造が崩れない。
 func nodesToText(nodes []NodeData) string {
 	var sb strings.Builder
 	var write func(d NodeData, indent int)
 	write = func(d NodeData, indent int) {
-		sb.WriteString(strings.Repeat("  ", indent) + d.Text + "\n")
+		pad := strings.Repeat("  ", indent)
+		lines := strings.Split(d.Text, "\n")
+		for i, l := range lines {
+			suffix := "  "
+			if i == len(lines)-1 {
+				suffix = ""
+			}
+			sb.WriteString(pad + l + suffix + "\n")
+		}
 		for _, child := range d.Children {
 			write(child, indent+1)
 		}
@@ -5077,7 +5116,13 @@ func parseMarkdown(src string, headerLevels int) (*Node, int, error) {
 	}
 
 	for _, line := range strings.Split(src, "\n") {
-		if strings.TrimSpace(line) == "" {
+		// 空行は基本的に読み飛ばすが、直前ノードの継続中 (=行頭からマーカーの
+		// テキスト開始列までが空白/タブで埋まっている) 場合は、それがノード内部の
+		// 空行として書き出されたものである可能性があるため、先に継続判定を行う
+		// (下の isMarker==false ブロック)。ここで無条件に continue すると、
+		// ノード本文中の空行を継続行判定より先に読み飛ばしてしまい、
+		// 複数行ノードの内部空行が消えてしまう。
+		if strings.TrimSpace(line) == "" && (lastNode == nil || lastContIndent < 0 || len(line) < lastContIndent) {
 			continue
 		}
 
